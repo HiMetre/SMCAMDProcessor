@@ -50,6 +50,9 @@ extern uint32_t pmRyzen_hpcpus;
 
 extern uint32_t pmRyzen_pstatelimit;
 
+extern uint8_t pmRyzen_cppc_enabled;
+extern uint8_t pmRyzen_cppc_highest[XNU_MAX_CPU];
+
 
 extern void pmRyzen_wrmsr_safe(void *, uint32_t, uint64_t);
 extern uint64_t pmRyzen_rdmsr_safe(void *, uint32_t);

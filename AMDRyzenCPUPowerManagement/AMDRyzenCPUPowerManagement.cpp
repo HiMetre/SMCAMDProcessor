@@ -134,10 +134,12 @@ void AMDRyzenCPUPowerManagement::initWorkLoop() {
 //                provider->write_msr(0xC0010296, val | (1 << 22) | (1 << 14) | (1 << 6));
 
                 uint64_t hwConfig;
-                if(!provider->read_msr(kMSR_HWCR, &hwConfig))
-                    panic("AMDCPUSupport::startWorkLoop: wtf?");
+                if(!provider->read_msr(kMSR_HWCR, &hwConfig)) {
+                    IOLog("AMDCPUSupport::startWorkLoop: failed to read HWCR\n");
+                    return;
+                }
 
-                hwConfig |= (1 << 30);
+                hwConfig |= (1ULL << 30);
                 provider->write_msr(kMSR_HWCR, hwConfig);
 
 
@@ -147,6 +149,12 @@ void AMDRyzenCPUPowerManagement::initWorkLoop() {
                 if(pmRyzen_cpu_is_master(cpu_num))
                     provider->dumpPstate();
 
+                if(provider->cppcActive) {
+                    if (provider->needsWakeRestore) {
+                        provider->write_msr(kMSR_PSTATE_CTL, 0);
+                    }
+                    provider->applyCPPCOnCurrentCore(true);
+                }
 
                 if(!pmRyzen_cpu_primary_in_core(cpu_num)) return;
                 uint8_t physical = pmRyzen_cpu_phys_num(cpu_num);
@@ -154,8 +162,10 @@ void AMDRyzenCPUPowerManagement::initWorkLoop() {
 
                 //Init performance frequency counter.
                 uint64_t APERF, MPERF;
-                if(!provider->read_msr(kMSR_APERF, &APERF) || !provider->read_msr(kMSR_MPERF, &MPERF))
-                    panic("AMDCPUSupport::startWorkLoop: wtf?");
+                if(!provider->read_msr(kMSR_APERF, &APERF) || !provider->read_msr(kMSR_MPERF, &MPERF)) {
+                    IOLog("AMDCPUSupport::startWorkLoop: failed to read APERF/MPERF\n");
+                    return;
+                }
 
                 provider->lastAPERF_perCore[physical] = APERF;
                 provider->lastMPERF_perCore[physical] = MPERF;
@@ -164,9 +174,38 @@ void AMDRyzenCPUPowerManagement::initWorkLoop() {
             
             //Make all cores P0 state by default.
             provider->PStateCtl = 0;
+            bool doWakeCpbReset = provider->needsWakeRestore && provider->cpbSupported && provider->getCPBState();
+            provider->needsWakeRestore = false;
+
+            if(provider->cppcSupported)
+                provider->publishCPPCProperties();
             
             provider->serviceInitialized = true;
-            provider->timerEvent_main->setTimeoutMS(1);
+            if (doWakeCpbReset) {
+                provider->wakeCpbStage = 1;
+                provider->timerEvent_main->setTimeoutMS(300);
+            } else {
+                provider->wakeCpbStage = 0;
+                provider->timerEvent_main->setTimeoutMS(1);
+            }
+            return;
+        }
+
+        // Non-blocking S3 wake CPB re-arm: AMD Cezanne/Zen3 SMU samples HWCR.CpbDis
+        // on a multi-ms tick, so hold CpbDis=1 for 100ms then restore 0.
+        if (provider->wakeCpbStage == 1) {
+            provider->setCPBState(false);
+            provider->wakeCpbStage = 2;
+            provider->timerEvent_main->setTimeoutMS(100);
+            return;
+        }
+        if (provider->wakeCpbStage == 2) {
+            provider->setCPBState(true);
+            provider->wakeCpbStage = 0;
+            if (provider->cppcActive) {
+                provider->applyCPPCRequest();
+            }
+            provider->timerEvent_main->setTimeoutMS(50);
             return;
         }
         
@@ -238,6 +277,7 @@ void AMDRyzenCPUPowerManagement::stopWorkLoop() {
     
     workLoop->disableAllEventSources();
     serviceInitialized = false;
+    wakeCpbStage = 0;
 }
 
 void AMDRyzenCPUPowerManagement::resumeWorkLoop() {
@@ -271,15 +311,15 @@ bool AMDRyzenCPUPowerManagement::start(IOService *provider){
     
     CPUInfo::getCpuid(1, 0, &cpuid_eax, &cpuid_ebx, &cpuid_ecx, &cpuid_edx);
     cpuFamily = ((cpuid_eax >> 20) & 0xff) + ((cpuid_eax >> 8) & 0xf);
-    cpuModel = ((cpuid_eax >> 16) & 0xf) + ((cpuid_eax >> 4) & 0xf);
+    cpuModel = (((cpuid_eax >> 16) & 0xf) << 4) | ((cpuid_eax >> 4) & 0xf);
     
     //Only 17h Family are supported offically by now.
-    // EDIT: add check bypass for 19h Zen 3 processors
-    cpuSupportedByCurrentVersion = (cpuFamily == 0x17 || cpuFamily == 0x19)? 1 : 0;
+    // EDIT: add check bypass for 19h Zen 3/4 and 1Ah Zen 5 processors
+    cpuSupportedByCurrentVersion = (cpuFamily == 0x17 || cpuFamily == 0x19 || cpuFamily == 0x1A)? 1 : 0;
     IOLog("AMDCPUSupport::start Family %02Xh, Model %02Xh\n", cpuFamily, cpuModel);
     
     CPUInfo::getCpuid(0x80000005, 0, &cpuid_eax, &cpuid_ebx, &cpuid_ecx, &cpuid_edx);
-    cpuCacheL1_perCore = (cpuid_ecx >> 24) + (cpuid_ecx >> 24);
+    cpuCacheL1_perCore = (cpuid_ecx >> 24) + (cpuid_edx >> 24);
     
     
     CPUInfo::getCpuid(0x80000006, 0, &cpuid_eax, &cpuid_ebx, &cpuid_ecx, &cpuid_edx);
@@ -291,6 +331,28 @@ bool AMDRyzenCPUPowerManagement::start(IOService *provider){
     
     CPUInfo::getCpuid(0x80000007, 0, &cpuid_eax, &cpuid_ebx, &cpuid_ecx, &cpuid_edx);
     cpbSupported = (cpuid_edx >> 9) & 0x1;
+
+    CPUInfo::getCpuid(0x80000008, 0, &cpuid_eax, &cpuid_ebx, &cpuid_ecx, &cpuid_edx);
+    cppcSupported = ((cpuid_ebx >> 27) & 0x1) != 0;
+    cppcRequested = checkKernelArgument("-amdcppc");
+    {
+        uint32_t argVal = 0;
+        if (PE_parse_boot_argn("amdcppc_epp", &argVal, sizeof(argVal))) {
+            cppcDefaultEpp = (uint8_t)min(argVal, 255U);
+            cppcEpp = cppcDefaultEpp;
+        }
+        if (PE_parse_boot_argn("amdcppc_max", &argVal, sizeof(argVal))) {
+            cppcMaxPerf = (uint8_t)min(argVal, 255U);
+        }
+        if (PE_parse_boot_argn("amdcppc_min", &argVal, sizeof(argVal))) {
+            cppcMinPerf = (uint8_t)min(argVal, 255U);
+        }
+        if (PE_parse_boot_argn("amdcppc_des", &argVal, sizeof(argVal))) {
+            cppcDesPerf = (uint8_t)min(argVal, 255U);
+        }
+    }
+    IOLog("AMDCPUSupport::start CPPC MSR supported=%d requested=%d epp=0x%02X max=%u min=%u des=%u\n",
+          cppcSupported ? 1 : 0, cppcRequested ? 1 : 0, cppcEpp, cppcMaxPerf, cppcMinPerf, cppcDesPerf);
 
     
     CPUInfo::getCpuid(0x00000005, 0, &cpuid_eax, &cpuid_ebx, &cpuid_ecx, &cpuid_edx);
@@ -317,11 +379,16 @@ bool AMDRyzenCPUPowerManagement::start(IOService *provider){
     }
     
     uint64_t rapl = 0;
-    if(!read_msr(kMSR_RAPL_PWR_UNIT, &rapl))
-        panic("AMDCPUSupport: unable to read power unit\n");
-    
-    pwrTimeUnit = pow((double)0.5, (double)((rapl >> 16) & 0xf));
-    pwrEnergyUnit = pow((double)0.5, (double)((rapl >> 8) & 0x1f));
+    if (read_msr(kMSR_RAPL_PWR_UNIT, &rapl)) {
+        uint8_t timeUnits = (uint8_t)((rapl >> 16) & 0xf);
+        uint8_t energyUnits = (uint8_t)((rapl >> 8) & 0x1f);
+        pwrTimeUnit = 1.0 / (double)(1ULL << timeUnits);
+        pwrEnergyUnit = 1.0 / (double)(1ULL << energyUnits);
+    } else {
+        IOLog("AMDCPUSupport::start WARN: unable to read RAPL power unit, using defaults\n");
+        pwrTimeUnit = 1.0 / (double)(1ULL << 10);
+        pwrEnergyUnit = 1.0 / (double)(1ULL << 16);
+    }
 //    IOLog("a %lld\n", (long long)(pwrTimeUnit * 10000000000));
 //    IOLog("b %lld\n", (long long)(pwrEnergyUnit * 10000000000));
     
@@ -368,6 +435,19 @@ bool AMDRyzenCPUPowerManagement::start(IOService *provider){
 
     xnuTSCFreq = *((uint64_t*)pmRyzen_symtable._tscFreq);
 
+    if (cppcSupported) {
+        if (probeCPPC() && cppcRequested) {
+            if (enableAndApplyCPPC()) {
+                cppcActive = true;
+                pmRyzen_cppc_enabled = 1;
+                IOLog("AMDCPUSupport::start CPPC2 active (highest=%u nominal=%u lowestNL=%u lowest=%u epp=0x%02X)\n",
+                      cppcBootHighest, cppcBootNominal, cppcBootLowestNonlinear, cppcBootLowest, cppcEpp);
+            } else {
+                IOLog("AMDCPUSupport::start CPPC2 enable failed, falling back to legacy P-State\n");
+            }
+        }
+    }
+
     pmRyzen_init(this);
 
     totalNumberOfLogicalCores = pmRyzen_num_logi;
@@ -378,6 +458,7 @@ bool AMDRyzenCPUPowerManagement::start(IOService *provider){
 
     workLoop = IOWorkLoop::workLoop();
     initWorkLoop();
+    publishCPPCProperties();
 
 
     PMinit();
@@ -421,6 +502,7 @@ IOReturn AMDRyzenCPUPowerManagement::setPowerState(unsigned long powerStateOrdin
         // Waking up
         IOLog("AMDCPUSupport::setPowerState preparing for wakeup\n");
         wentToSleep = false;
+        needsWakeRestore = true;
         resumeWorkLoop();
     }
 
@@ -478,26 +560,25 @@ void AMDRyzenCPUPowerManagement::registerRequest(){
 void AMDRyzenCPUPowerManagement::updateClockSpeed(uint8_t physical){
     
     uint64_t msr_value_buf = 0;
-    bool err = !read_msr(kMSR_HARDWARE_PSTATE_STATUS, &msr_value_buf);
-    if(err) panic("AMDCPUSupport::updateClockSpeed: fucked up");
+    if (!read_msr(kMSR_HARDWARE_PSTATE_STATUS, &msr_value_buf)) {
+        IOLog("AMDCPUSupport::updateClockSpeed: failed to read MSR 0xC0010293\n");
+        return;
+    }
     
     //Convert register value to clock speed.
     uint32_t eax = (uint32_t)(msr_value_buf & 0xffffffff);
     
-    // MSRC001_0293
-    // CurHwPstate [24:22]
-    // CurCpuVid [21:14]
-    // CurCpuDfsId [13:8]
-    // CurCpuFid [7:0]
-    float curCpuDfsId = (float)((eax >> 8) & 0x3f);
-    float curCpuFid = (float)(eax & 0xff);
+    float clock = 0.0f;
+    if (cpuFamily >= 0x1A) {
+        clock = (float)(eax & 0xfff) * 5.0f;
+    } else {
+        // MSRC001_0293: CurCpuDfsId [13:8], CurCpuFid [7:0]
+        float curCpuDfsId = (float)((eax >> 8) & 0x3f);
+        float curCpuFid = (float)(eax & 0xff);
+        clock = (curCpuDfsId > 0.0f) ? (curCpuFid / curCpuDfsId * 200.0f) : 0.0f;
+    }
     
-    float clock = curCpuFid / curCpuDfsId * 200.0f;
-    
-//    PStateCur_perCore[physical] = curHwPstate;
     effFreq_perCore[physical] = clock;
-    
-    //    IOLog("AMDCPUSupport::updateClockSpeed: %u\n", curHwPstate);
 }
 
 void AMDRyzenCPUPowerManagement::calculateEffectiveFrequency(uint8_t physical){
@@ -540,6 +621,7 @@ void AMDRyzenCPUPowerManagement::calculateEffectiveFrequency(uint8_t physical){
     }
     
     float freqP0 = PStateDefClock_perCore[0];
+    if (freqP0 <= 0.0f) return;
     
     uint64_t deltaAPERF = APERF - lastAPERF;
     float effFreq = ((float)deltaAPERF / (float)(MPERF - lastMPERF)) * freqP0;
@@ -553,7 +635,7 @@ void AMDRyzenCPUPowerManagement::updateInstructionDelta(uint8_t cpu_num){
     uint64_t insCount;
     
     if(!read_msr(kMSR_PERF_IRPC, &insCount))
-        panic("AMDCPUSupport::updateInstructionDelta: fucked up");
+        return;
     
     
     //Skip if overflowed
@@ -577,6 +659,7 @@ void AMDRyzenCPUPowerManagement::updateInstructionDelta(uint8_t cpu_num){
 }
 
 void AMDRyzenCPUPowerManagement::applyPowerControl(){
+    if (cppcActive) return;
     mp_rendezvous(nullptr, [](void *obj) {
         auto provider = static_cast<AMDRyzenCPUPowerManagement*>(obj);
         provider->write_msr(kMSR_PSTATE_CTL, (uint64_t)(provider->PStateCtl & 0x7));
@@ -587,8 +670,10 @@ void AMDRyzenCPUPowerManagement::setCPBState(bool enabled){
     if(!cpbSupported) return;
     
     uint64_t hwConfig;
-    if(!read_msr(kMSR_HWCR, &hwConfig))
-        panic("AMDCPUSupport::setCPBState: wtf?");
+    if(!read_msr(kMSR_HWCR, &hwConfig)) {
+        IOLog("AMDCPUSupport::setCPBState: failed to read HWCR\n");
+        return;
+    }
     
     if(enabled){
         hwConfig &= ~(1 << 25);
@@ -608,8 +693,10 @@ void AMDRyzenCPUPowerManagement::setCPBState(bool enabled){
 
 bool AMDRyzenCPUPowerManagement::getCPBState(){
     uint64_t hwConfig;
-    if(!read_msr(kMSR_HWCR, &hwConfig))
-        panic("AMDCPUSupport::start: wtf?");
+    if(!read_msr(kMSR_HWCR, &hwConfig)) {
+        IOLog("AMDCPUSupport::getCPBState: failed to read HWCR\n");
+        return false;
+    }
     
     return !((hwConfig >> 25) & 0x1);
 }
@@ -646,21 +733,30 @@ void AMDRyzenCPUPowerManagement::updatePackageEnergy(){
     uint64_t ctsc = rdtsc64();
 
     uint64_t msr_value_buf = 0;
-    read_msr(kMSR_PKG_ENERGY_STAT, &msr_value_buf);
+    if (!read_msr(kMSR_PKG_ENERGY_STAT, &msr_value_buf))
+        return;
 
     uint32_t energyValue = (uint32_t)(msr_value_buf & 0xffffffff);
+    uint32_t energyDelta = energyValue - (uint32_t)lastUpdateEnergyValue;
+    if (energyDelta > 0x80000000u) {
+        lastUpdateEnergyValue = energyValue;
+        pwrLastTSC = ctsc;
+        return;
+    }
 
-    uint64_t energyDelta = (lastUpdateEnergyValue <= energyValue) ?
-    energyValue - lastUpdateEnergyValue : UINT32_MAX - lastUpdateEnergyValue;
+    if (ctsc <= pwrLastTSC || xnuTSCFreq == 0) {
+        lastUpdateEnergyValue = energyValue;
+        pwrLastTSC = ctsc;
+        return;
+    }
 
-    double seconds = (ctsc - pwrLastTSC) / (double)(xnuTSCFreq);
-    double e = (pwrEnergyUnit * energyDelta) / (seconds);
-    e *= pwrTimeUnit * 1000;
-    uniPackageEnergy = e;
-
+    double seconds = (double)(ctsc - pwrLastTSC) / (double)(xnuTSCFreq);
+    if (seconds > 0.0) {
+        uniPackageEnergy = (pwrEnergyUnit * (double)energyDelta) / seconds;
+    }
 
     lastUpdateEnergyValue = energyValue;
-    pwrLastTSC = rdtsc64();
+    pwrLastTSC = ctsc;
 }
 
 void AMDRyzenCPUPowerManagement::dumpPstate(){
@@ -668,24 +764,27 @@ void AMDRyzenCPUPowerManagement::dumpPstate(){
     uint8_t len = 0;
     for (uint32_t i = 0; i < kMSR_PSTATE_LEN; i++) {
         uint64_t msr_value_buf = 0;
-        bool err = !read_msr(kMSR_PSTATE_0 + i, &msr_value_buf);
-        if(err) panic("AMDCPUSupport::dumpPstate: fucked up");
+        if (!read_msr(kMSR_PSTATE_0 + i, &msr_value_buf)) {
+            IOLog("AMDCPUSupport::dumpPstate: failed to read MSR 0x%X\n", kMSR_PSTATE_0 + i);
+            continue;
+        }
         
         uint32_t eax = (uint32_t)(msr_value_buf & 0xffffffff);
         
-        // CpuVid [21:14]
-        // CpuDfsId [13:8]
-        // CpuFid [7:0]
-        int curCpuDfsId = (int)((eax >> 8) & 0x3f);
-        int curCpuFid = (int)(eax & 0xff);
-        
-        float clock = (float)((float)curCpuFid / (float)curCpuDfsId * 200.0);
+        float clock = 0.0f;
+        if (cpuFamily >= 0x1A) {
+            clock = (float)(eax & 0xfff) * 5.0f;
+        } else {
+            // CpuVid [21:14], CpuDfsId [13:8], CpuFid [7:0]
+            int curCpuDfsId = (int)((eax >> 8) & 0x3f);
+            int curCpuFid = (int)(eax & 0xff);
+            clock = (curCpuDfsId > 0) ? ((float)curCpuFid / (float)curCpuDfsId * 200.0f) : 0.0f;
+        }
         
         PStateDef_perCore[i] = msr_value_buf;
         PStateDefClock_perCore[i] = clock;
         
         if(msr_value_buf & ((uint64_t)1 << 63)) len++;
-        //        IOLog("a: %llu", msr_value_buf);
     }
     
     PStateEnabledLen = max(PStateEnabledLen, len);
@@ -740,10 +839,208 @@ uint32_t AMDRyzenCPUPowerManagement::getPMPStateLimit(){
 }
 
 void AMDRyzenCPUPowerManagement::setPMPStateLimit(uint32_t state){
+    if (cppcActive) {
+        if (state == 2) {
+            setCPPCLpm(true);
+        } else if (state == 1) {
+            setCPPCLpm(false);
+        }
+        return;
+    }
     pmRyzen_pstatelimit = min(2, state);
     if(state > 0){
         pmRyzen_PState_reset();
     }
+}
+
+bool AMDRyzenCPUPowerManagement::isValidCPPCCap1(uint64_t cap1){
+    uint8_t lowest = (uint8_t)(cap1 & 0xFF);
+    uint8_t lowestNL = (uint8_t)((cap1 >> 8) & 0xFF);
+    uint8_t nominal = (uint8_t)((cap1 >> 16) & 0xFF);
+    uint8_t highest = (uint8_t)((cap1 >> 24) & 0xFF);
+    return lowest > 0 && lowestNL >= lowest && nominal >= lowestNL && highest >= nominal;
+}
+
+bool AMDRyzenCPUPowerManagement::probeCPPC(){
+    if (!cppcSupported) return false;
+
+    struct ProbeCtx {
+        AMDRyzenCPUPowerManagement *self;
+        volatile uint32_t validCores;
+        volatile uint32_t invalidCores;
+    } ctx = { this, 0, 0 };
+
+    mp_rendezvous_no_intrs([](void *arg) {
+        auto *c = static_cast<ProbeCtx*>(arg);
+        auto *self = c->self;
+        int cn = cpu_number();
+        if (cn < 0 || cn >= XNU_MAX_CPU) return;
+
+        uint64_t cap1 = 0;
+        if (self->read_msr(kMSR_AMD_CPPC_CAP1, &cap1) && isValidCPPCCap1(cap1)) {
+            self->cppcCap1_perCpu[cn] = cap1;
+            pmRyzen_cppc_highest[cn] = (uint8_t)((cap1 >> 24) & 0xFF);
+            __sync_fetch_and_add(&c->validCores, 1);
+            if (cn == 0) {
+                uint64_t en = 0, req = 0, st = 0;
+                if (self->read_msr(kMSR_AMD_CPPC_ENABLE, &en)) self->cppcEnableRaw = en;
+                if (self->read_msr(kMSR_AMD_CPPC_REQ, &req)) self->cppcReq_perCpu[0] = req;
+                if (self->read_msr(kMSR_AMD_CPPC_STATUS, &st)) self->cppcStatusRaw = st;
+            }
+        } else {
+            self->cppcCap1_perCpu[cn] = 0;
+            pmRyzen_cppc_highest[cn] = 0;
+            __sync_fetch_and_add(&c->invalidCores, 1);
+        }
+    }, &ctx);
+
+    cppcCapValid = (ctx.validCores > 0 && ctx.invalidCores == 0 && isValidCPPCCap1(cppcCap1_perCpu[0]));
+    if (cppcCapValid) {
+        uint64_t cap0 = cppcCap1_perCpu[0];
+        cppcBootLowest = (uint8_t)(cap0 & 0xFF);
+        cppcBootLowestNonlinear = (uint8_t)((cap0 >> 8) & 0xFF);
+        cppcBootNominal = (uint8_t)((cap0 >> 16) & 0xFF);
+        cppcBootHighest = (uint8_t)((cap0 >> 24) & 0xFF);
+    }
+    IOLog("AMDCPUSupport::probeCPPC valid=%d (ok=%u bad=%u cap0=0x%08llX en=0x%llX req=0x%08llX)\n",
+          cppcCapValid ? 1 : 0, ctx.validCores, ctx.invalidCores,
+          cppcCap1_perCpu[0], cppcEnableRaw, cppcReq_perCpu[0]);
+    return cppcCapValid;
+}
+
+bool AMDRyzenCPUPowerManagement::applyCPPCOnCurrentCore(bool writeEnable){
+    int cn = cpu_number();
+    if (cn < 0 || cn >= XNU_MAX_CPU) return false;
+
+    uint64_t cap1 = cppcCap1_perCpu[cn];
+    if (!isValidCPPCCap1(cap1)) {
+        if (!read_msr(kMSR_AMD_CPPC_CAP1, &cap1) || !isValidCPPCCap1(cap1))
+            return false;
+        cppcCap1_perCpu[cn] = cap1;
+        pmRyzen_cppc_highest[cn] = (uint8_t)((cap1 >> 24) & 0xFF);
+    }
+
+    if (writeEnable) {
+        uint64_t en = 0;
+        if (!read_msr(kMSR_AMD_CPPC_ENABLE, &en))
+            return false;
+        if ((en & 1ULL) == 0 || needsWakeRestore) {
+            if (!write_msr(kMSR_AMD_CPPC_ENABLE, en | 1ULL))
+                return false;
+            en |= 1ULL;
+        }
+        if (cn == 0) cppcEnableRaw = en;
+    }
+
+    uint8_t lowest = (uint8_t)(cap1 & 0xFF);
+    uint8_t highest = (uint8_t)((cap1 >> 24) & 0xFF);
+
+    uint8_t maxP = (cppcMaxPerf == 0 || cppcMaxPerf > highest) ? highest : cppcMaxPerf;
+    if (maxP < lowest) maxP = lowest;
+
+    uint8_t minP = (cppcMinPerf == 0) ? lowest : cppcMinPerf;
+    if (minP < lowest) minP = lowest;
+    if (minP > maxP) minP = maxP;
+
+    uint8_t desP = cppcDesPerf;
+    if (desP != 0) {
+        if (desP < minP) desP = minP;
+        if (desP > maxP) desP = maxP;
+    }
+
+    uint64_t req = ((uint64_t)maxP) |
+                   ((uint64_t)minP << 8) |
+                   ((uint64_t)desP << 16) |
+                   ((uint64_t)cppcEpp << 24);
+
+    if (!write_msr(kMSR_AMD_CPPC_REQ, req))
+        return false;
+
+    cppcReq_perCpu[cn] = req;
+    if (cn == 0) {
+        uint64_t st = 0;
+        if (read_msr(kMSR_AMD_CPPC_STATUS, &st)) cppcStatusRaw = st;
+    }
+    return true;
+}
+
+bool AMDRyzenCPUPowerManagement::enableAndApplyCPPC(){
+    if (!cppcSupported || !cppcCapValid) return false;
+
+    struct ApplyCtx {
+        AMDRyzenCPUPowerManagement *self;
+        volatile uint32_t failed;
+    } ctx = { this, 0 };
+
+    mp_rendezvous_no_intrs([](void *arg) {
+        auto *c = static_cast<ApplyCtx*>(arg);
+        if (!c->self->applyCPPCOnCurrentCore(true))
+            __sync_fetch_and_add(&c->failed, 1);
+    }, &ctx);
+
+    return ctx.failed == 0;
+}
+
+bool AMDRyzenCPUPowerManagement::applyCPPCRequest(){
+    if (!cppcActive) return false;
+
+    struct ApplyCtx {
+        AMDRyzenCPUPowerManagement *self;
+        volatile uint32_t failed;
+    } ctx = { this, 0 };
+
+    mp_rendezvous_no_intrs([](void *arg) {
+        auto *c = static_cast<ApplyCtx*>(arg);
+        if (!c->self->applyCPPCOnCurrentCore(false))
+            __sync_fetch_and_add(&c->failed, 1);
+    }, &ctx);
+
+    publishCPPCProperties();
+    return ctx.failed == 0;
+}
+
+bool AMDRyzenCPUPowerManagement::setCPPCParams(uint8_t epp, uint8_t maxPerf, uint8_t minPerf, uint8_t desPerf){
+    if (!cppcActive) return false;
+    cppcEpp = epp;
+    cppcMaxPerf = maxPerf;
+    cppcMinPerf = minPerf;
+    cppcDesPerf = desPerf;
+    cppcLpmEnabled = (epp >= 0xC0 && maxPerf > 0 && maxPerf <= cppcBootNominal);
+    return applyCPPCRequest();
+}
+
+void AMDRyzenCPUPowerManagement::setCPPCLpm(bool enabled){
+    if (!cppcActive) return;
+    cppcLpmEnabled = enabled;
+    if (enabled) {
+        cppcEpp = 0xC0;
+        cppcMaxPerf = cppcBootNominal;
+        cppcMinPerf = 0;
+        cppcDesPerf = 0;
+    } else {
+        cppcEpp = cppcDefaultEpp;
+        cppcMaxPerf = 0;
+        cppcMinPerf = 0;
+        cppcDesPerf = 0;
+    }
+    applyCPPCRequest();
+}
+
+void AMDRyzenCPUPowerManagement::publishCPPCProperties(){
+    setProperty("CPPCSupported", cppcSupported);
+    setProperty("CPPCCapValid", cppcCapValid);
+    setProperty("CPPCActive", cppcActive);
+    setProperty("CPPCHighestPerf", (uint64_t)cppcBootHighest, 32);
+    setProperty("CPPCNominalPerf", (uint64_t)cppcBootNominal, 32);
+    setProperty("CPPCLowestNonlinearPerf", (uint64_t)cppcBootLowestNonlinear, 32);
+    setProperty("CPPCLowestPerf", (uint64_t)cppcBootLowest, 32);
+    setProperty("CPPCEPP", (uint64_t)cppcEpp, 32);
+    setProperty("CPPCMaxPerf", (uint64_t)cppcMaxPerf, 32);
+    setProperty("CPPCMinPerf", (uint64_t)cppcMinPerf, 32);
+    setProperty("CPPCDesPerf", (uint64_t)cppcDesPerf, 32);
+    setProperty("CPPCCap1Raw", cppcCap1_perCpu[0], 64);
+    setProperty("CPPCEnableRaw", cppcEnableRaw, 64);
+    setProperty("CPPCReqRaw", cppcReq_perCpu[0], 64);
 }
 
 uint32_t AMDRyzenCPUPowerManagement::getHPcpus(){

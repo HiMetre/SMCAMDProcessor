@@ -3,6 +3,7 @@ Lilu.kext/
 VirtualSMC.kext/
 VirtualSMC/
 SMCAMDProcessor.xcodeproj/
+build/
 .DS_Store
 
 cleanup.py

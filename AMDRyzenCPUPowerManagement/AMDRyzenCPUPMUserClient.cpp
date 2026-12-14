@@ -403,7 +403,11 @@ IOReturn AMDRyzenCPUPMUserClient::externalMethod(uint32_t selector, IOExternalMe
                 
             uint64_t *dataOut = (uint64_t*) arguments->structureOutput;
 
-            dataOut[0] = (uint64_t)(fProvider->getPMPStateLimit() == 2 ? 1 : 0);
+            if (fProvider->cppcActive) {
+                dataOut[0] = (uint64_t)(fProvider->cppcLpmEnabled ? 1 : 0);
+            } else {
+                dataOut[0] = (uint64_t)(fProvider->getPMPStateLimit() == 2 ? 1 : 0);
+            }
             break;
         }
             
@@ -419,6 +423,111 @@ IOReturn AMDRyzenCPUPMUserClient::externalMethod(uint32_t selector, IOExternalMe
             
             fProvider->setPMPStateLimit(enabled ? 2 : 1);
             
+            break;
+        }
+
+        //Get CPPC status summary (8 x uint64_t)
+        case 20: {
+            if (!arguments->structureOutput || arguments->structureOutputSize < 8 * sizeof(uint64_t))
+                return kIOReturnBadArgument;
+
+            uint64_t liveEn = fProvider->cppcEnableRaw;
+            uint64_t liveSt = fProvider->cppcStatusRaw;
+            if (fProvider->cppcSupported && fProvider->cppcCapValid) {
+                uint64_t v = 0;
+                if (fProvider->read_msr(AMDRyzenCPUPowerManagement::kMSR_AMD_CPPC_ENABLE, &v))
+                    liveEn = v;
+                if (fProvider->read_msr(AMDRyzenCPUPowerManagement::kMSR_AMD_CPPC_STATUS, &v))
+                    liveSt = v;
+            }
+
+            arguments->scalarOutputCount = 0;
+            arguments->structureOutputSize = 8 * sizeof(uint64_t);
+
+            uint64_t *dataOut = (uint64_t*) arguments->structureOutput;
+            dataOut[0] = (uint64_t)(fProvider->cppcSupported ? 1 : 0);
+            dataOut[1] = (uint64_t)(fProvider->cppcCapValid ? 1 : 0);
+            dataOut[2] = (uint64_t)(fProvider->cppcActive ? 1 : 0);
+            dataOut[3] = fProvider->cppcCap1_perCpu[0];
+            dataOut[4] = fProvider->cppcReq_perCpu[0];
+            dataOut[5] = liveEn;
+            dataOut[6] = liveSt;
+            dataOut[7] = ((uint64_t)fProvider->cppcEpp) |
+                         ((uint64_t)fProvider->cppcMaxPerf << 8) |
+                         ((uint64_t)fProvider->cppcMinPerf << 16) |
+                         ((uint64_t)fProvider->cppcDesPerf << 24);
+            break;
+        }
+
+        //Get per-logical-CPU CPPC CAP1 raw MSR values
+        case 21: {
+            uint32_t nLogi = min((uint32_t)XNU_MAX_CPU, fProvider->totalNumberOfLogicalCores);
+            if (!arguments->structureOutput || arguments->structureOutputSize < nLogi * sizeof(uint64_t))
+                return kIOReturnBadArgument;
+
+            arguments->scalarOutputCount = 1;
+            arguments->scalarOutput[0] = nLogi;
+            arguments->structureOutputSize = nLogi * sizeof(uint64_t);
+
+            uint64_t *dataOut = (uint64_t*) arguments->structureOutput;
+            for (uint32_t i = 0; i < nLogi; i++) {
+                dataOut[i] = fProvider->cppcCap1_perCpu[i];
+            }
+            break;
+        }
+
+        //Set CPPC parameters: scalarInput = [epp] or [epp, maxPerf, minPerf, desPerf]
+        case 22: {
+            arguments->scalarOutputCount = 0;
+            arguments->structureOutputSize = 0;
+
+            if (!fProvider->cppcActive)
+                return kIOReturnNoDevice;
+
+            if (arguments->scalarInputCount == 1) {
+                uint64_t epp = arguments->scalarInput[0];
+                if (epp > 255) return kIOReturnBadArgument;
+                if (!fProvider->setCPPCParams((uint8_t)epp, fProvider->cppcMaxPerf,
+                                              fProvider->cppcMinPerf, fProvider->cppcDesPerf))
+                    return kIOReturnIOError;
+            } else if (arguments->scalarInputCount == 4) {
+                uint64_t epp = arguments->scalarInput[0];
+                uint64_t maxP = arguments->scalarInput[1];
+                uint64_t minP = arguments->scalarInput[2];
+                uint64_t desP = arguments->scalarInput[3];
+                if (epp > 255 || maxP > 255 || minP > 255 || desP > 255)
+                    return kIOReturnBadArgument;
+                if (!fProvider->setCPPCParams((uint8_t)epp, (uint8_t)maxP,
+                                              (uint8_t)minP, (uint8_t)desP))
+                    return kIOReturnIOError;
+            } else {
+                return kIOReturnBadArgument;
+            }
+            break;
+        }
+
+        //Enable CPPC at runtime (optional if booted without -amdcppc)
+        case 23: {
+            arguments->scalarOutputCount = 0;
+            arguments->structureOutputSize = 0;
+
+            if (!fProvider->cppcSupported || !fProvider->cppcCapValid)
+                return kIOReturnUnsupported;
+            if (fProvider->cppcActive)
+                break;
+
+            pmRyzen_cppc_enabled = 1;
+            mp_rendezvous_no_intrs([](void *obj) {
+                auto *p = static_cast<AMDRyzenCPUPowerManagement*>(obj);
+                p->write_msr(AMDRyzenCPUPowerManagement::kMSR_PSTATE_CTL, 0);
+            }, fProvider);
+
+            if (!fProvider->enableAndApplyCPPC()) {
+                pmRyzen_cppc_enabled = 0;
+                return kIOReturnIOError;
+            }
+            fProvider->cppcActive = true;
+            fProvider->publishCPPCProperties();
             break;
         }
         

@@ -122,6 +122,11 @@ public:
     static constexpr uint32_t kMSR_PERF_CTR_0 = 0xC0010004;
     static constexpr uint32_t kMSR_PERF_IRPC = 0xC00000E9;
     static constexpr uint32_t kMSR_CSTATE_ADDR = 0xC0010073;
+    static constexpr uint32_t kMSR_AMD_CPPC_CAP1 = 0xC00102B0;
+    static constexpr uint32_t kMSR_AMD_CPPC_ENABLE = 0xC00102B1;
+    static constexpr uint32_t kMSR_AMD_CPPC_CAP2 = 0xC00102B2;
+    static constexpr uint32_t kMSR_AMD_CPPC_REQ = 0xC00102B3;
+    static constexpr uint32_t kMSR_AMD_CPPC_STATUS = 0xC00102B4;
     
     
 //    static constexpr uint32_t EF = 0x88;
@@ -176,6 +181,15 @@ public:
     void setPMPStateLimit(uint32_t);
     
     uint32_t getHPcpus();
+
+    bool probeCPPC();
+    bool enableAndApplyCPPC();
+    bool applyCPPCRequest();
+    bool applyCPPCOnCurrentCore(bool writeEnable);
+    bool setCPPCParams(uint8_t epp, uint8_t maxPerf, uint8_t minPerf, uint8_t desPerf);
+    void setCPPCLpm(bool enabled);
+    void publishCPPCProperties();
+    static bool isValidCPPCCap1(uint64_t cap1);
     
     uint32_t totalNumberOfPhysicalCores;
     uint32_t totalNumberOfLogicalCores;
@@ -275,5 +289,29 @@ private:
     void initWorkLoop();
     void stopWorkLoop();
     void resumeWorkLoop();
+
+public:
+    // Appended at the end of the class to preserve exact 0.7.2 ABI field offsets
+    // for dependent kexts such as SMCAMDProcessor.kext.
+    bool cppcSupported = false;
+    bool cppcRequested = false;
+    bool cppcCapValid = false;
+    bool cppcActive = false;
+    bool cppcLpmEnabled = false;
+    uint8_t cppcDefaultEpp = 0x80;
+    uint8_t cppcEpp = 0x80;
+    uint8_t cppcMaxPerf = 0; // 0 = per-core highest_perf
+    uint8_t cppcMinPerf = 0; // 0 = per-core lowest_perf
+    uint8_t cppcDesPerf = 0; // 0 = hardware autonomous EPP mode
+    uint8_t cppcBootLowest = 0;
+    uint8_t cppcBootLowestNonlinear = 0;
+    uint8_t cppcBootNominal = 0;
+    uint8_t cppcBootHighest = 0;
+    uint64_t cppcCap1_perCpu[XNU_MAX_CPU] {};
+    uint64_t cppcReq_perCpu[XNU_MAX_CPU] {};
+    uint64_t cppcEnableRaw = 0;
+    uint64_t cppcStatusRaw = 0;
+    bool needsWakeRestore = false;
+    uint8_t wakeCpbStage = 0;
 };
 #endif

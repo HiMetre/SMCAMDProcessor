@@ -30,6 +30,9 @@ uint64_t pmRyzen_p_sutsc;
 uint32_t pmRyzen_hpcpus = 0;
 uint32_t pmRyzen_pstatelimit;
 
+uint8_t pmRyzen_cppc_enabled = 0;
+uint8_t pmRyzen_cppc_highest[XNU_MAX_CPU] = {0};
+
 void(*pmRyzen_pmUnRegister)(pmDispatch_t*) = 0;
 void(*pmRyzen_cpu_NMI)(int) = 0;
 void(*pmRyzen_NMI_enabled)(boolean_t) = 0;
@@ -114,7 +117,7 @@ void pmRyzen_init_PState(){
 }
 
 inline void set_PState(pmProcessor_t *cpu, uint8_t state){
-    if(pmRyzen_pstatelimit == 0) return;
+    if(pmRyzen_cppc_enabled || pmRyzen_pstatelimit == 0) return;
     state = min(pmRyzen_pstatelimit, state);
     if(cpu->PState == state) return;
     
@@ -138,6 +141,7 @@ void pmRyzen_doPState_reset(){
 }
 
 void pmRyzen_PState_reset(){
+    if(pmRyzen_cppc_enabled) return;
     pmRyzen_hpcpus = 0;
     if(pmRyzen_pstatelimit == 0) pmRyzen_pstatelimit = 1;
     mp_rendezvous_no_intrs(&pmRyzen_doPState_reset, NULL);
@@ -205,8 +209,10 @@ void pmRyzen_init(void *handle){
     pmRyzen_p_sdtsc = (uint64_t)((double)pmRyzen_effective_timetsc * PSTATE_STEPDOWN_THRE);
     pmRyzen_p_sutsc = (uint64_t)((double)pmRyzen_effective_timetsc * PSTATE_STEPUP_THRE);
     
-    pmRyzen_init_PState();
-    pmRyzen_PState_reset();
+    if(!pmRyzen_cppc_enabled){
+        pmRyzen_init_PState();
+        pmRyzen_PState_reset();
+    }
     
     cb.initComplete();
 }
@@ -312,14 +318,16 @@ uint64_t pmRyzen_machine_idle(uint64_t maxDur){
         uint64_t rt = self->eff_timeacc - self->eff_idleacc;
         
         //Avoid using xmm registers shared within same core.
-        if(rt > pmRyzen_p_sutsc){
-            set_PState(self, 0);
-            self->ll_count = 0;
-        } else if(rt < pmRyzen_p_sdtsc){
-            self->ll_count++;
-            if(self->ll_count > PSTATE_STEPDOWN_TIME + pmRyzen_hpcpus * PSTATE_STEPDOWN_MP_GAIN){
+        if(!pmRyzen_cppc_enabled){
+            if(rt > pmRyzen_p_sutsc){
+                set_PState(self, 0);
                 self->ll_count = 0;
-                set_PState(self, self->PState+1);
+            } else if(rt < pmRyzen_p_sdtsc){
+                self->ll_count++;
+                if(self->ll_count > PSTATE_STEPDOWN_TIME + pmRyzen_hpcpus * PSTATE_STEPDOWN_MP_GAIN){
+                    self->ll_count = 0;
+                    set_PState(self, self->PState+1);
+                }
             }
         }
         
@@ -390,17 +398,28 @@ int pmRyzen_choose_cpu(int startCPU, int endCPU, int preferredCPU){
     //We only provide a hint as scheduler will make the final decision anyway.
   
 //    return preferredCPU;
-    
-    if(pmRyzen_cpus[preferredCPU].cpu_awake)
+    if(preferredCPU >= 0 && preferredCPU < XNU_MAX_CPU && pmRyzen_cpus[preferredCPU].cpu_awake)
         return preferredCPU;
 
-    if(pmRyzen_cpus[pmRyzen_last_woken_cpu].cpu_awake)
-        return pmRyzen_last_woken_cpu;
-    
-//    for(int i = startCPU; i < endCPU; i++){
-//        if(i != pmRyzen_last_idle_cpu && pmRyzen_cpus[i].cpu_awake)
-//            return i;
-//    }
+    if(pmRyzen_cppc_enabled){
+        int lo = startCPU < 0 ? 0 : startCPU;
+        int hi = endCPU > XNU_MAX_CPU ? XNU_MAX_CPU : endCPU;
+        if((uint32_t)hi > pmRyzen_num_logi && pmRyzen_num_logi > 0)
+            hi = (int)pmRyzen_num_logi;
+        int bestCPU = -1;
+        uint8_t bestPerf = 0;
+        for(int i = lo; i < hi; i++){
+            if(pmRyzen_cpus[i].cpu_awake && pmRyzen_cppc_highest[i] > bestPerf){
+                bestPerf = pmRyzen_cppc_highest[i];
+                bestCPU = i;
+            }
+        }
+        if(bestCPU >= 0)
+            return bestCPU;
+    }
+
+    if(pmRyzen_last_woken_cpu < XNU_MAX_CPU && pmRyzen_cpus[pmRyzen_last_woken_cpu].cpu_awake)
+        return (int)pmRyzen_last_woken_cpu;
     
     return preferredCPU;
 }
