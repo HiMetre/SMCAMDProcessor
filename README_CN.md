@@ -47,7 +47,7 @@
 - **[AMDRyzenCPUPowerManagement.hpp](AMDRyzenCPUPowerManagement/AMDRyzenCPUPowerManagement.hpp) / [AMDRyzenCPUPowerManagement.cpp](AMDRyzenCPUPowerManagement/AMDRyzenCPUPowerManagement.cpp)**：
   - 新增 AMD CPPC2 MSR 常量（`0xC00102B0`–`0xC00102B4`）与通用探测：检查 `CPUID 0x80000008 EBX[27]`，在 `pmRyzen_init` 之前用 `rdmsr_carefully` 对全部逻辑核只读探测 `CAP1`，并严格校验 `highest >= nominal >= lowestNonlinear >= lowest > 0`；
   - 仅在带 `-amdcppc` 启动参数（或运行时通过 UserClient selector `23` 显式开启）且全核 `CAP1` 合法时，写入 `MSR_AMD_CPPC_ENABLE = 1` 与按核钳位后的 `MSR_AMD_CPPC_REQ`（默认 `DES_PERF = 0` 硬件自治模式、`EPP = 0x80`、`min = lowest`、`max = per-core highest`）；不支持的 CPU 或 BIOS 未开启 CPPC 时自动无感回退原版 Legacy P-State；
-  - 复用 `initWorkLoop()` 唤醒后的全核 `mp_rendezvous_no_intrs` 同步块，在 **S3 睡眠唤醒后清零 `MSR_PSTATE_CTL`、重写 `CPPC_ENABLE` 与 `CPPC_REQ`，并在唤醒 300 ms 后通过非阻塞定时器状态机对 `HWCR.CpbDis` 执行 100 ms 宽度的 `1 → 0` 复位**（AMD Cezanne/Zen 3 SMU 轮询间隔为毫秒级，微秒级脉冲无法被采样，100 ms 保持可稳定重新激活 S3 唤醒后的硬件睿频）；
+  - 复用 `initWorkLoop()` 唤醒后的全核 `mp_rendezvous_no_intrs` 同步块，在 **S3 睡眠唤醒后清零 `MSR_PSTATE_CTL`、重写 `CPPC_ENABLE` 与 `CPPC_REQ`，并在唤醒 2000 ms 后通过非阻塞定时器状态机对 `HWCR.CpbDis` 执行 150 ms 宽度的 `1 → 0` 复位**（Cezanne 等 APU 的 CPU 与核显共用 MP1 SMU，长睡唤醒时核显驱动 `ATY,RadeonFramebuffer` 耗时可达 500–600 ms，延迟 2000 ms 可避开核显复位覆盖；150 ms 保持则确保毫秒级轮询的 SMU 稳定采到边沿，重新激活 S3 唤醒后的硬件睿频）；同时在 `resumeWorkLoop()` 显式重设定时器、在 `stopWorkLoop()` 防止 150 ms 窗口被二次睡眠打断，并通过 IORegistry 导出 `CPPCWakeRestoreCount` 计数便于核验；
   - `selector 20` 实时回读硬件 `MSR_AMD_CPPC_ENABLE` / `STATUS` 而非返回开机缓存；
   - 将 CPPC 状态与 `CAP1`/`REQ` 导出为 IORegistry 属性（`CPPCSupported`、`CPPCCapValid`、`CPPCActive`、`CPPCEPP`、`CPPCMaxPerf` 等）；
   - 放行 Zen 5（Family `0x1A`）识别与 12-bit FID 频率解码；修正 `cpuModel` 解码（`((eax >> 16 & 0xf) << 4) | (eax >> 4 & 0xf)`）与 L1 缓存解码；去掉全部 MSR 读取失败 `panic()`；修复 `updatePackageEnergy()` 32-bit 回绕与时间戳漂移；

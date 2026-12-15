@@ -313,5 +313,6 @@ public:
     uint64_t cppcStatusRaw = 0;
     bool needsWakeRestore = false;
     uint8_t wakeCpbStage = 0;
+    uint32_t cppcWakeRestoreCount = 0;
 };
 #endif

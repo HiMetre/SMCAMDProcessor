@@ -183,7 +183,9 @@ void AMDRyzenCPUPowerManagement::initWorkLoop() {
             provider->serviceInitialized = true;
             if (doWakeCpbReset) {
                 provider->wakeCpbStage = 1;
-                provider->timerEvent_main->setTimeoutMS(300);
+                // Wait 2000ms so shared-SMU APU drivers (e.g. ATY,RadeonFramebuffer taking
+                // 500-600ms on deep S3 wake) finish resuming before re-arming CPB.
+                provider->timerEvent_main->setTimeoutMS(2000);
             } else {
                 provider->wakeCpbStage = 0;
                 provider->timerEvent_main->setTimeoutMS(1);
@@ -192,18 +194,21 @@ void AMDRyzenCPUPowerManagement::initWorkLoop() {
         }
 
         // Non-blocking S3 wake CPB re-arm: AMD Cezanne/Zen3 SMU samples HWCR.CpbDis
-        // on a multi-ms tick, so hold CpbDis=1 for 100ms then restore 0.
+        // on a multi-ms tick, so hold CpbDis=1 for 150ms then restore 0.
         if (provider->wakeCpbStage == 1) {
             provider->setCPBState(false);
             provider->wakeCpbStage = 2;
-            provider->timerEvent_main->setTimeoutMS(100);
+            provider->timerEvent_main->setTimeoutMS(150);
             return;
         }
         if (provider->wakeCpbStage == 2) {
             provider->setCPBState(true);
             provider->wakeCpbStage = 0;
+            provider->cppcWakeRestoreCount++;
             if (provider->cppcActive) {
                 provider->applyCPPCRequest();
+            } else {
+                provider->publishCPPCProperties();
             }
             provider->timerEvent_main->setTimeoutMS(50);
             return;
@@ -274,14 +279,23 @@ void AMDRyzenCPUPowerManagement::initWorkLoop() {
 void AMDRyzenCPUPowerManagement::stopWorkLoop() {
 //    IOLog("AMDCPUSupport::startWorkLoop stopping timer");
 
-    
     workLoop->disableAllEventSources();
+    if (wakeCpbStage == 2) {
+        // Never enter sleep with CPB left disabled if sleep interrupts the 150ms window.
+        setCPBState(true);
+    }
     serviceInitialized = false;
     wakeCpbStage = 0;
 }
 
 void AMDRyzenCPUPowerManagement::resumeWorkLoop() {
     workLoop->enableAllEventSources();
+    if (timerEvent_main) {
+        timerEvent_main->setTimeoutMS(50);
+    }
+    if (timerEvent_tempe) {
+        timerEvent_tempe->setTimeoutMS(HF_TEMP_SAMPLE_PERIOD);
+    }
 }
 
 bool AMDRyzenCPUPowerManagement::start(IOService *provider){
@@ -1041,6 +1055,7 @@ void AMDRyzenCPUPowerManagement::publishCPPCProperties(){
     setProperty("CPPCCap1Raw", cppcCap1_perCpu[0], 64);
     setProperty("CPPCEnableRaw", cppcEnableRaw, 64);
     setProperty("CPPCReqRaw", cppcReq_perCpu[0], 64);
+    setProperty("CPPCWakeRestoreCount", (uint64_t)cppcWakeRestoreCount, 32);
 }
 
 uint32_t AMDRyzenCPUPowerManagement::getHPcpus(){
