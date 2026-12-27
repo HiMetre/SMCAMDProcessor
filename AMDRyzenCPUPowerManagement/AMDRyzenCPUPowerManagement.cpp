@@ -67,6 +67,10 @@ retry:
 }
 
 void AMDRyzenCPUPowerManagement::free(){
+    if (smuLock) {
+        IOLockFree(smuLock);
+        smuLock = nullptr;
+    }
     IOService::free();
 }
 
@@ -209,6 +213,9 @@ void AMDRyzenCPUPowerManagement::initWorkLoop() {
                 provider->applyCPPCRequest();
             } else {
                 provider->publishCPPCProperties();
+            }
+            if (provider->gfxClkSupported && provider->gfxClkMinMHz > kGFXCLK_MIN_FLOOR_MHZ) {
+                provider->setMinGfxClk(provider->gfxClkMinMHz);
             }
             provider->timerEvent_main->setTimeoutMS(50);
             return;
@@ -473,6 +480,10 @@ bool AMDRyzenCPUPowerManagement::start(IOService *provider){
     workLoop = IOWorkLoop::workLoop();
     initWorkLoop();
     publishCPPCProperties();
+
+    smuLock = IOLockAlloc();
+    probeGFXClk();
+    publishGFXClkProperties();
 
 
     PMinit();
@@ -1056,6 +1067,101 @@ void AMDRyzenCPUPowerManagement::publishCPPCProperties(){
     setProperty("CPPCEnableRaw", cppcEnableRaw, 64);
     setProperty("CPPCReqRaw", cppcReq_perCpu[0], 64);
     setProperty("CPPCWakeRestoreCount", (uint64_t)cppcWakeRestoreCount, 32);
+}
+
+uint32_t AMDRyzenCPUPowerManagement::smnRead32(uint32_t addr){
+    IOPCIAddressSpace space;
+    space.bits = 0x00;
+    fIOPCIDevice->configWrite32(space, (UInt8)kFAMILY_17H_PCI_CONTROL_REGISTER, addr);
+    return fIOPCIDevice->configRead32(space, kFAMILY_17H_PCI_CONTROL_REGISTER + 4);
+}
+
+void AMDRyzenCPUPowerManagement::smnWrite32(uint32_t addr, uint32_t val){
+    IOPCIAddressSpace space;
+    space.bits = 0x00;
+    fIOPCIDevice->configWrite32(space, (UInt8)kFAMILY_17H_PCI_CONTROL_REGISTER, addr);
+    fIOPCIDevice->configWrite32(space, kFAMILY_17H_PCI_CONTROL_REGISTER + 4, val);
+}
+
+bool AMDRyzenCPUPowerManagement::sendSmuMp1Msg(uint32_t msg, uint32_t arg, uint32_t *outArg, uint32_t *outRsp){
+    if (!fIOPCIDevice) return false;
+    if (smuLock) IOLockLock(smuLock);
+
+    // Wait for any in-flight SMU command to finish (bounded poll)
+    uint32_t rsp = 0;
+    for (int i = 0; i < 4000; i++) {
+        rsp = smnRead32(kSMU_MP1_C2PMSG_RSP);
+        if (rsp != 0) break;
+        IODelay(10);
+    }
+    if (rsp == 0) {
+        if (smuLock) IOLockUnlock(smuLock);
+        if (outRsp) *outRsp = 0;
+        return false;
+    }
+
+    // Clear response, write argument, write message
+    smnWrite32(kSMU_MP1_C2PMSG_RSP, 0);
+    smnWrite32(kSMU_MP1_C2PMSG_ARG, arg);
+    smnWrite32(kSMU_MP1_C2PMSG_CMD, msg);
+
+    rsp = 0;
+    for (int i = 0; i < 8000; i++) {
+        rsp = smnRead32(kSMU_MP1_C2PMSG_RSP);
+        if (rsp != 0) break;
+        IODelay(10);
+    }
+
+    uint32_t retArg = (outArg && rsp == kSMU_RSP_OK) ? smnRead32(kSMU_MP1_C2PMSG_ARG) : 0;
+    if (smuLock) IOLockUnlock(smuLock);
+
+    if (outArg) *outArg = retArg;
+    if (outRsp) *outRsp = rsp;
+    return rsp == kSMU_RSP_OK;
+}
+
+bool AMDRyzenCPUPowerManagement::probeGFXClk(){
+    bool supportedFamilyModel =
+        (cpuFamily == 0x17 && (cpuModel == 0x60 || cpuModel == 0x68)) || // Renoir / Lucienne
+        (cpuFamily == 0x19 && cpuModel == 0x50);                         // Cezanne / Barcelo
+    if (!supportedFamilyModel || !fIOPCIDevice) {
+        gfxClkSupported = false;
+        return false;
+    }
+
+    uint32_t ver = 0;
+    uint32_t rsp = 0;
+    bool ok = sendSmuMp1Msg(kSMU_MSG_GetSmuVersion, 0, &ver, &rsp);
+    gfxClkSmuVersion = ver;
+    gfxClkLastResult = rsp;
+    gfxClkSupported = ok && ver != 0;
+    IOLog("AMDCPUSupport::probeGFXClk supported=%d smuVer=0x%08X rsp=0x%X\n",
+          gfxClkSupported ? 1 : 0, ver, rsp);
+    return gfxClkSupported;
+}
+
+bool AMDRyzenCPUPowerManagement::setMinGfxClk(uint32_t mhz){
+    if (!gfxClkSupported) return false;
+    if (mhz == 0) mhz = kGFXCLK_MIN_FLOOR_MHZ;
+    if (mhz < kGFXCLK_MIN_FLOOR_MHZ) mhz = kGFXCLK_MIN_FLOOR_MHZ;
+    if (mhz > kGFXCLK_MAX_FLOOR_MHZ) mhz = kGFXCLK_MAX_FLOOR_MHZ;
+
+    uint32_t rsp = 0;
+    bool ok = sendSmuMp1Msg(kSMU_MSG_SetHardMinGfxClk, mhz, nullptr, &rsp);
+    gfxClkLastResult = rsp;
+    if (ok) {
+        gfxClkMinMHz = mhz;
+    }
+    publishGFXClkProperties();
+    IOLog("AMDCPUSupport::setMinGfxClk mhz=%u ok=%d rsp=0x%X\n", mhz, ok ? 1 : 0, rsp);
+    return ok;
+}
+
+void AMDRyzenCPUPowerManagement::publishGFXClkProperties(){
+    setProperty("GFXClkSupported", gfxClkSupported);
+    setProperty("GFXClkMinMHz", (uint64_t)gfxClkMinMHz, 32);
+    setProperty("GFXClkSmuVersion", (uint64_t)gfxClkSmuVersion, 32);
+    setProperty("GFXClkLastResult", (uint64_t)gfxClkLastResult, 32);
 }
 
 uint32_t AMDRyzenCPUPowerManagement::getHPcpus(){

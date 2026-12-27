@@ -127,6 +127,18 @@ public:
     static constexpr uint32_t kMSR_AMD_CPPC_CAP2 = 0xC00102B2;
     static constexpr uint32_t kMSR_AMD_CPPC_REQ = 0xC00102B3;
     static constexpr uint32_t kMSR_AMD_CPPC_STATUS = 0xC00102B4;
+
+    // AMD SMU v12.0 (Renoir / Lucienne / Cezanne) driver MP1 mailbox (C2PMSG_66/90/82)
+    // Used by Linux amdgpu smu_v12_0_ppsmc.h and NootedRed (matches PPSMC_MSG_SetHardMinGfxClk = 0x31)
+    static constexpr uint32_t kSMU_MP1_C2PMSG_CMD       = 0x03B10A08;
+    static constexpr uint32_t kSMU_MP1_C2PMSG_RSP       = 0x03B10A68;
+    static constexpr uint32_t kSMU_MP1_C2PMSG_ARG       = 0x03B10A48;
+    static constexpr uint32_t kSMU_MSG_GetSmuVersion    = 0x02;
+    static constexpr uint32_t kSMU_MSG_SetSoftMaxGfxClk = 0x30;
+    static constexpr uint32_t kSMU_MSG_SetHardMinGfxClk = 0x31;
+    static constexpr uint32_t kSMU_RSP_OK               = 0x01;
+    static constexpr uint32_t kGFXCLK_MIN_FLOOR_MHZ     = 400;
+    static constexpr uint32_t kGFXCLK_MAX_FLOOR_MHZ     = 2000;
     
     
 //    static constexpr uint32_t EF = 0x88;
@@ -190,6 +202,13 @@ public:
     void setCPPCLpm(bool enabled);
     void publishCPPCProperties();
     static bool isValidCPPCCap1(uint64_t cap1);
+
+    uint32_t smnRead32(uint32_t addr);
+    void smnWrite32(uint32_t addr, uint32_t val);
+    bool sendSmuMp1Msg(uint32_t msg, uint32_t arg, uint32_t *outArg, uint32_t *outRsp);
+    bool probeGFXClk();
+    bool setMinGfxClk(uint32_t mhz);
+    void publishGFXClkProperties();
     
     uint32_t totalNumberOfPhysicalCores;
     uint32_t totalNumberOfLogicalCores;
@@ -314,5 +333,12 @@ public:
     bool needsWakeRestore = false;
     uint8_t wakeCpbStage = 0;
     uint32_t cppcWakeRestoreCount = 0;
+
+    // Appended at the end to preserve ABI offsets for dependent kexts
+    IOLock *smuLock = nullptr;
+    bool gfxClkSupported = false;
+    uint32_t gfxClkMinMHz = kGFXCLK_MIN_FLOOR_MHZ;
+    uint32_t gfxClkSmuVersion = 0;
+    uint32_t gfxClkLastResult = 0;
 };
 #endif

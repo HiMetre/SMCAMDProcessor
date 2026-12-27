@@ -530,6 +530,26 @@ IOReturn AMDRyzenCPUPMUserClient::externalMethod(uint32_t selector, IOExternalMe
             fProvider->publishCPPCProperties();
             break;
         }
+
+        //Set iGPU minimum clock (HardMinGfxClk in MHz): scalarInput = [mhz] (0 = reset to 400)
+        case 24: {
+            arguments->scalarOutputCount = 0;
+            arguments->structureOutputSize = 0;
+
+            if (!fProvider->gfxClkSupported)
+                return kIOReturnUnsupported;
+            if (arguments->scalarInputCount != 1)
+                return kIOReturnBadArgument;
+
+            uint64_t mhz = arguments->scalarInput[0];
+            if (mhz != 0 && (mhz < AMDRyzenCPUPowerManagement::kGFXCLK_MIN_FLOOR_MHZ ||
+                             mhz > AMDRyzenCPUPowerManagement::kGFXCLK_MAX_FLOOR_MHZ))
+                return kIOReturnBadArgument;
+
+            if (!fProvider->setMinGfxClk((uint32_t)mhz))
+                return kIOReturnIOError;
+            break;
+        }
         
         //Try load SMC driver
         case 90: {
