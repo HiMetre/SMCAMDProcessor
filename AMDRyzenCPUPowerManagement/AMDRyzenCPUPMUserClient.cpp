@@ -550,6 +550,54 @@ IOReturn AMDRyzenCPUPMUserClient::externalMethod(uint32_t selector, IOExternalMe
                 return kIOReturnIOError;
             break;
         }
+
+        //Get/Set iGPU auto-boost & live GFXCLK telemetry:
+        //  scalarInputCount == 0: returns 6 uint64_t in structureOutput:
+        //    [supported, autoEnabled, currentMHz, appliedMinMHz, baseMinMHz, autoMaxMHz | (busyPct << 32)]
+        //  scalarInputCount >= 1:
+        //    [0] = autoEnabled (0 or 1)
+        //    [1] = optional autoMaxMHz (0 = keep current, else 400..2000)
+        //    [2] = optional workloadMask (0xFFFFFFFF = clear to 0, non-zero = mask & 0x3D)
+        case 25: {
+            arguments->scalarOutputCount = 0;
+
+            if (!fProvider->gfxClkSupported)
+                return kIOReturnUnsupported;
+
+            if (arguments->scalarInputCount == 0) {
+                if (arguments->structureOutputSize < 6 * sizeof(uint64_t))
+                    return kIOReturnBadArgument;
+                uint32_t liveMHz = fProvider->gfxClkCurrentMHz;
+                if (fProvider->readCurrentGfxClk(&liveMHz)) {
+                    fProvider->gfxClkCurrentMHz = liveMHz;
+                }
+                arguments->structureOutputSize = 6 * sizeof(uint64_t);
+                uint64_t *out = (uint64_t *)arguments->structureOutput;
+                out[0] = fProvider->gfxClkSupported ? 1ULL : 0ULL;
+                out[1] = fProvider->gfxClkAutoEnabled ? 1ULL : 0ULL;
+                out[2] = (uint64_t)fProvider->gfxClkCurrentMHz;
+                out[3] = (uint64_t)fProvider->gfxClkMinMHz;
+                out[4] = (uint64_t)fProvider->gfxClkBaseMinMHz;
+                out[5] = (uint64_t)fProvider->gfxClkAutoMaxMHz | ((uint64_t)fProvider->gfxClkBusyPct << 32);
+                break;
+            }
+
+            arguments->structureOutputSize = 0;
+            bool enable = arguments->scalarInput[0] != 0;
+            uint32_t maxMHz = (arguments->scalarInputCount >= 2) ? (uint32_t)arguments->scalarInput[1] : 0;
+            if (maxMHz != 0 && (maxMHz < AMDRyzenCPUPowerManagement::kGFXCLK_MIN_FLOOR_MHZ ||
+                                maxMHz > AMDRyzenCPUPowerManagement::kGFXCLK_MAX_FLOOR_MHZ))
+                return kIOReturnBadArgument;
+
+            fProvider->setGfxAutoConfig(enable, maxMHz);
+
+            if (arguments->scalarInputCount >= 3 && arguments->scalarInput[2] != 0) {
+                uint32_t wmask = (arguments->scalarInput[2] == 0xFFFFFFFFULL) ? 0U : (uint32_t)arguments->scalarInput[2];
+                if (!fProvider->setGfxWorkloadMask(wmask))
+                    return kIOReturnIOError;
+            }
+            break;
+        }
         
         //Try load SMC driver
         case 90: {

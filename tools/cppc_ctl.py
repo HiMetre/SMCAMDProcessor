@@ -102,6 +102,18 @@ def cmd_status(conn):
         print(f"  CPU {i:2d}: 0x{c:08X}  lowest={lo:3d}  lowestNL={lnl:3d}  nominal={nom:3d}  highest={hi:3d}")
 
 
+def cmd_gfx_status(conn):
+    _, buf = call(conn, 25, out_sc_cnt=0, out_buf_sz=48)
+    sup, auto_en, cur_mhz, applied_min, base_min, packed = struct.unpack("<6Q", buf)
+    auto_max = packed & 0xFFFFFFFF
+    busy_pct = (packed >> 32) & 0xFFFFFFFF
+    print(f"GFXClk Supported : {bool(sup)}")
+    print(f"GFXClk Auto      : {bool(auto_en)} (max={auto_max} MHz)")
+    print(f"GFXClk Live      : {cur_mhz} MHz")
+    print(f"GFXClk Floor     : applied={applied_min} MHz, base={base_min} MHz")
+    print(f"GPU Activity     : {busy_pct}%")
+
+
 def main():
     args = sys.argv[1:]
     conn = open_service()
@@ -122,12 +134,36 @@ def main():
             call(conn, 22, in_scalars=vals, out_sc_cnt=0, out_buf_sz=0)
             print(f"Set CPPC epp=0x{vals[0]:02X} max={vals[1]} min={vals[2]} des={vals[3]}")
             cmd_status(conn)
+        elif args[0] == "gfx":
+            if len(args) == 1:
+                cmd_gfx_status(conn)
+            elif args[1] == "auto" and len(args) in (3, 4):
+                en = 1 if int(args[2], 0) else 0
+                mx = int(args[3], 0) if len(args) == 4 else 0
+                call(conn, 25, in_scalars=(en, mx), out_sc_cnt=0, out_buf_sz=0)
+                cmd_gfx_status(conn)
+            elif args[1] == "min" and len(args) == 3:
+                mhz = int(args[2], 0)
+                call(conn, 24, in_scalars=(mhz,), out_sc_cnt=0, out_buf_sz=0)
+                cmd_gfx_status(conn)
+            elif args[1] == "workload" and len(args) == 3:
+                mask = int(args[2], 0)
+                _, buf = call(conn, 25, out_sc_cnt=0, out_buf_sz=48)
+                _, auto_en, _, _, _, packed = struct.unpack("<6Q", buf)
+                arg_mask = 0xFFFFFFFF if mask == 0 else mask
+                call(conn, 25, in_scalars=(auto_en, packed & 0xFFFFFFFF, arg_mask), out_sc_cnt=0, out_buf_sz=0)
+                print(f"Set SMU WorkloadMask = 0x{mask & 0x3D:02X}")
+                cmd_gfx_status(conn)
+            else:
+                print("Usage: cppc_ctl.py gfx [auto <0|1> [maxMHz] | min <MHz> | workload <mask>]")
+                return 2
         else:
             print("Usage:")
             print("  cppc_ctl.py status")
             print("  cppc_ctl.py enable")
             print("  cppc_ctl.py epp <0..255|0x00..0xFF>")
             print("  cppc_ctl.py set <epp> <maxPerf> <minPerf> <desPerf>")
+            print("  cppc_ctl.py gfx [auto <0|1> [maxMHz] | min <MHz> | workload <mask>]")
             return 2
     finally:
         IOKIT.IOServiceClose(conn)
