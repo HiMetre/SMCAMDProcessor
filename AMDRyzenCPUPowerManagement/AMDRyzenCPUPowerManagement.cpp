@@ -215,20 +215,14 @@ void AMDRyzenCPUPowerManagement::initWorkLoop() {
                 provider->publishCPPCProperties();
             }
             if (provider->gfxClkSupported) {
-                if (provider->gfxClkAutoMaxMHz < kGFXCLK_MAX_FLOOR_MHZ) {
-                    provider->applyGfxClkCeiling(provider->gfxClkAutoMaxMHz);
+                if (provider->gfxClkMaxMHz < kGFXCLK_MAX_FLOOR_MHZ) {
+                    provider->applyGfxClkCeiling(provider->gfxClkMaxMHz);
                 }
                 uint32_t restoreMHz = provider->gfxClkBaseMinMHz;
                 if (restoreMHz > kGFXCLK_MIN_FLOOR_MHZ) {
-                    provider->applyGfxClkFloor(min(restoreMHz, provider->gfxClkAutoMaxMHz));
+                    provider->applyGfxClkFloor(min(restoreMHz, provider->gfxClkMaxMHz));
                 } else {
                     provider->gfxClkMinMHz = kGFXCLK_MIN_FLOOR_MHZ;
-                }
-                provider->gfxClkHighTicks = 0;
-                provider->gfxClkLowTicks = 0;
-                provider->gfxClkReadDivider = 0;
-                if (provider->timerEvent_gfx && provider->gfxClkAutoEnabled) {
-                    provider->timerEvent_gfx->setTimeoutMS(kGFXCLK_AUTO_POLL_MS);
                 }
             }
             provider->timerEvent_main->setTimeoutMS(50);
@@ -307,12 +301,6 @@ void AMDRyzenCPUPowerManagement::stopWorkLoop() {
     }
     serviceInitialized = false;
     wakeCpbStage = 0;
-    gfxClkHighTicks = 0;
-    gfxClkLowTicks = 0;
-    gfxClkReadDivider = 0;
-    if (timerEvent_gfx) {
-        timerEvent_gfx->cancelTimeout();
-    }
 }
 
 void AMDRyzenCPUPowerManagement::resumeWorkLoop() {
@@ -502,21 +490,17 @@ bool AMDRyzenCPUPowerManagement::start(IOService *provider){
     initWorkLoop();
     publishCPPCProperties();
 
-    gfxClkAutoEnabled = !checkKernelArgument("-noamdgfxauto");
     {
         uint32_t argVal = 0;
-        if (PE_parse_boot_argn("amdgfxauto_max", &argVal, sizeof(argVal))) {
-            gfxClkAutoMaxMHz = max(kGFXCLK_MIN_FLOOR_MHZ, min(kGFXCLK_MAX_FLOOR_MHZ, argVal));
+        if (PE_parse_boot_argn("amdgfx_max", &argVal, sizeof(argVal))) {
+            gfxClkMaxMHz = max(kGFXCLK_MIN_FLOOR_MHZ, min(kGFXCLK_MAX_FLOOR_MHZ, argVal));
         }
     }
     if (probeGFXClk()) {
-        if (gfxClkAutoMaxMHz < kGFXCLK_MAX_FLOOR_MHZ) {
-            applyGfxClkCeiling(gfxClkAutoMaxMHz);
+        if (gfxClkMaxMHz < kGFXCLK_MAX_FLOOR_MHZ) {
+            applyGfxClkCeiling(gfxClkMaxMHz);
         }
         readCurrentGfxClk(&gfxClkCurrentMHz);
-        if (gfxClkAutoEnabled) {
-            startGFXClkTimer();
-        }
     }
     publishGFXClkProperties();
 
@@ -534,16 +518,6 @@ void AMDRyzenCPUPowerManagement::stop(IOService *provider){
     IOLog("AMDCPUSupport stopped\n");
     
     stopWorkLoop();
-    if (timerEvent_gfx) {
-        timerEvent_gfx->cancelTimeout();
-        workLoop->removeEventSource(timerEvent_gfx);
-        timerEvent_gfx->release();
-        timerEvent_gfx = nullptr;
-    }
-    if (gpuAccel) {
-        gpuAccel->release();
-        gpuAccel = nullptr;
-    }
     timerEvent_main->cancelTimeout();
     workLoop->removeEventSource(timerEvent_main);
     timerEvent_main->release();
@@ -1222,7 +1196,7 @@ bool AMDRyzenCPUPowerManagement::applyGfxClkCeiling(uint32_t mhz){
     bool ok = sendSmuMp1Msg(kSMU_MSG_SetSoftMaxGfxClk, mhz, nullptr, &rsp);
     gfxClkLastResult = rsp;
     if (ok) {
-        gfxClkAutoMaxMHz = mhz;
+        gfxClkMaxMHz = mhz;
     }
     return ok;
 }
@@ -1234,8 +1208,6 @@ bool AMDRyzenCPUPowerManagement::setMinGfxClk(uint32_t mhz){
     if (mhz > kGFXCLK_MAX_FLOOR_MHZ) mhz = kGFXCLK_MAX_FLOOR_MHZ;
 
     gfxClkBaseMinMHz = mhz;
-    gfxClkHighTicks = 0;
-    gfxClkLowTicks = 0;
     bool ok = applyGfxClkFloor(mhz);
     publishGFXClkProperties();
     IOLog("AMDCPUSupport::setMinGfxClk base=%u ok=%d rsp=0x%X\n", mhz, ok ? 1 : 0, gfxClkLastResult);
@@ -1256,238 +1228,31 @@ bool AMDRyzenCPUPowerManagement::setGfxWorkloadMask(uint32_t mask){
     return ok;
 }
 
-bool AMDRyzenCPUPowerManagement::setGfxAutoConfig(bool enabled, uint32_t maxMHz){
+bool AMDRyzenCPUPowerManagement::setGfxMaxClk(uint32_t maxMHz){
     if (!gfxClkSupported) return false;
-    gfxClkAutoEnabled = enabled;
-    if (maxMHz != 0) {
-        uint32_t clamped = max(kGFXCLK_MIN_FLOOR_MHZ, min(kGFXCLK_MAX_FLOOR_MHZ, maxMHz));
-        if (clamped < gfxClkBaseMinMHz) {
-            gfxClkBaseMinMHz = clamped;
-        }
-        if (gfxClkMinMHz > clamped) {
-            applyGfxClkFloor(clamped);
-        }
-        applyGfxClkCeiling(clamped);
+    uint32_t clamped = (maxMHz == 0)
+        ? kGFXCLK_MAX_FLOOR_MHZ
+        : max(kGFXCLK_MIN_FLOOR_MHZ, min(kGFXCLK_MAX_FLOOR_MHZ, maxMHz));
+    if (clamped < gfxClkBaseMinMHz) {
+        gfxClkBaseMinMHz = clamped;
     }
-    gfxClkHighTicks = 0;
-    gfxClkLowTicks = 0;
-    gfxClkReadDivider = 0;
-    if (!enabled) {
-        if (timerEvent_gfx) {
-            timerEvent_gfx->cancelTimeout();
-        }
-        if (gfxClkMinMHz != gfxClkBaseMinMHz) {
-            applyGfxClkFloor(gfxClkBaseMinMHz);
-        }
-    } else if (!wentToSleep) {
-        if (!timerEvent_gfx) {
-            startGFXClkTimer();
-        } else {
-            timerEvent_gfx->setTimeoutMS(kGFXCLK_AUTO_POLL_MS);
-        }
+    if (gfxClkMinMHz > clamped) {
+        applyGfxClkFloor(clamped);
     }
+    bool ok = applyGfxClkCeiling(clamped);
     publishGFXClkProperties();
-    IOLog("AMDCPUSupport::setGfxAutoConfig enabled=%d max=%u base=%u\n",
-          gfxClkAutoEnabled ? 1 : 0, gfxClkAutoMaxMHz, gfxClkBaseMinMHz);
-    return true;
-}
-
-static bool parseSerializedIntKey(const char *xml, const char *keyTag, uint32_t *outVal) {
-    if (!xml || !keyTag || !outVal) return false;
-    const char *p = strstr(xml, keyTag);
-    if (!p) return false;
-    p += strlen(keyTag);
-    const char *intTag = strstr(p, "<integer");
-    if (!intTag || (intTag - p) > 64) return false;
-    const char *gt = strchr(intTag, '>');
-    if (!gt) return false;
-    p = gt + 1;
-    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
-
-    uint64_t val = 0;
-    if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
-        p += 2;
-        if (!((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f') || (*p >= 'A' && *p <= 'F')))
-            return false;
-        while (true) {
-            char c = *p++;
-            if (c >= '0' && c <= '9') val = (val << 4) | (uint64_t)(c - '0');
-            else if (c >= 'a' && c <= 'f') val = (val << 4) | (uint64_t)(c - 'a' + 10);
-            else if (c >= 'A' && c <= 'F') val = (val << 4) | (uint64_t)(c - 'A' + 10);
-            else break;
-        }
-    } else if (*p >= '0' && *p <= '9') {
-        while (*p >= '0' && *p <= '9') {
-            val = val * 10ULL + (uint64_t)(*p++ - '0');
-        }
-    } else {
-        return false;
-    }
-
-    *outVal = (uint32_t)val;
-    return true;
-}
-
-bool AMDRyzenCPUPowerManagement::readGpuActivityPct(uint32_t *outPct){
-    if (!outPct) return false;
-
-    if (gpuAccel && gpuAccel->isInactive()) {
-        gpuAccel->release();
-        gpuAccel = nullptr;
-    }
-
-    if (!gpuAccel) {
-        if (gfxClkProbeCooldown > 0) {
-            gfxClkProbeCooldown--;
-            return false;
-        }
-        gfxClkProbeCooldown = 4; // retry every ~2s until IOAccelerator attaches
-        OSDictionary *match = IOService::serviceMatching("IOAccelerator");
-        if (match) {
-            OSIterator *iter = IOService::getMatchingServices(match);
-            match->release();
-            if (iter) {
-                IOService *svc = OSDynamicCast(IOService, iter->getNextObject());
-                if (svc) {
-                    svc->retain();
-                    gpuAccel = svc;
-                }
-                iter->release();
-            }
-        }
-        if (!gpuAccel) return false;
-    }
-
-    // IOAccelerator generates PerformanceStatistics dynamically inside serializeProperties()
-    OSSerialize *s = OSSerialize::withCapacity(32768);
-    if (!s) return false;
-
-    bool found = false;
-    if (gpuAccel->serializeProperties(s)) {
-        const char *xml = s->text();
-        uint32_t v = 0;
-        if (parseSerializedIntKey(xml, "<key>GPU Activity(%)</key>", &v) ||
-            parseSerializedIntKey(xml, "<key>Device Utilization %</key>", &v)) {
-            *outPct = (v > 100U) ? 100U : v;
-            found = true;
-        }
-    }
-    s->release();
-    return found;
-}
-
-void AMDRyzenCPUPowerManagement::updateGFXClkAuto(){
-    if (!serviceInitialized || wentToSleep || wakeCpbStage != 0 || !gfxClkSupported || !gfxClkAutoEnabled) {
-        return;
-    }
-
-    uint32_t prevCur = gfxClkCurrentMHz;
-    uint32_t prevBusy = gfxClkBusyPct;
-    uint32_t prevMin = gfxClkMinMHz;
-
-    uint32_t busy = 0;
-    bool haveBusy = readGpuActivityPct(&busy);
-    if (haveBusy) {
-        gfxClkBusyPct = busy;
-    }
-
-    bool floorChanged = false;
-    if (haveBusy) {
-        // Explicit ceiling set via SetSoftMaxGfxClk (defaults to 2000 MHz Performance when unlinked)
-        uint32_t cap = gfxClkAutoMaxMHz;
-        if (cap < gfxClkBaseMinMHz) {
-            cap = gfxClkBaseMinMHz;
-        }
-
-        if (busy >= 80U) {
-            if (gfxClkHighTicks < 255) gfxClkHighTicks++;
-        } else {
-            gfxClkHighTicks = 0;
-        }
-
-        uint32_t desired = gfxClkBaseMinMHz;
-        if (busy >= 80U && gfxClkHighTicks >= 1) {
-            desired = cap;
-        } else if (busy >= 55U) {
-            desired = min(cap, 1400U);
-        } else if (busy >= 25U) {
-            desired = min(cap, 1000U);
-        }
-        if (desired < gfxClkBaseMinMHz) {
-            desired = gfxClkBaseMinMHz;
-        }
-
-        if (gfxClkMinMHz > cap) {
-            // Immediately honor a tighter mode ceiling
-            gfxClkLowTicks = 0;
-            floorChanged = applyGfxClkFloor(cap);
-        } else if (desired > gfxClkMinMHz) {
-            // Fast attack on rising GPU load
-            gfxClkLowTicks = 0;
-            floorChanged = applyGfxClkFloor(desired);
-        } else if (gfxClkMinMHz > gfxClkBaseMinMHz) {
-            // Per-tier hysteresis step-down (4 ticks = 2.0s below tier threshold)
-            uint32_t dropThresh = 20U;
-            uint32_t nextFloor = gfxClkBaseMinMHz;
-            if (gfxClkMinMHz > 1400U) {
-                dropThresh = 65U;
-                nextFloor = max(gfxClkBaseMinMHz, min(cap, 1400U));
-            } else if (gfxClkMinMHz > 1000U) {
-                dropThresh = 42U;
-                nextFloor = max(gfxClkBaseMinMHz, min(cap, 1000U));
-            }
-
-            if (busy < dropThresh) {
-                if (++gfxClkLowTicks >= 4) {
-                    gfxClkLowTicks = 0;
-                    if (nextFloor != gfxClkMinMHz) {
-                        floorChanged = applyGfxClkFloor(nextFloor);
-                    }
-                }
-            } else {
-                gfxClkLowTicks = 0;
-            }
-        } else {
-            gfxClkLowTicks = 0;
-        }
-    }
-
-    if (floorChanged || ++gfxClkReadDivider >= kGFXCLK_SMU_READ_DIVIDER) {
-        gfxClkReadDivider = 0;
-        readCurrentGfxClk(&gfxClkCurrentMHz);
-    }
-
-    if (++gfxClkPubDivider >= 2 || prevMin != gfxClkMinMHz || prevCur != gfxClkCurrentMHz || prevBusy != gfxClkBusyPct) {
-        gfxClkPubDivider = 0;
-        publishGFXClkProperties();
-    }
-}
-
-void AMDRyzenCPUPowerManagement::startGFXClkTimer(){
-    if (!workLoop || !gfxClkSupported || timerEvent_gfx) return;
-
-    timerEvent_gfx = IOTimerEventSource::timerEventSource(this, [](OSObject *object, IOTimerEventSource *sender) {
-        AMDRyzenCPUPowerManagement *provider = OSDynamicCast(AMDRyzenCPUPowerManagement, object);
-        if (!provider) return;
-        provider->updateGFXClkAuto();
-        if (!provider->wentToSleep && provider->gfxClkAutoEnabled) {
-            sender->setTimeoutMS(kGFXCLK_AUTO_POLL_MS);
-        }
-    });
-    if (timerEvent_gfx) {
-        workLoop->addEventSource(timerEvent_gfx);
-        timerEvent_gfx->setTimeoutMS(1000); // initial settle delay
-    }
+    IOLog("AMDCPUSupport::setGfxMaxClk max=%u base=%u ok=%d\n",
+          gfxClkMaxMHz, gfxClkBaseMinMHz, ok ? 1 : 0);
+    return ok;
 }
 
 void AMDRyzenCPUPowerManagement::publishGFXClkProperties(){
     setProperty("GFXClkSupported", gfxClkSupported);
     setProperty("GFXClkMinMHz", (uint64_t)gfxClkMinMHz, 32);
     setProperty("GFXClkBaseMinMHz", (uint64_t)gfxClkBaseMinMHz, 32);
+    setProperty("GFXClkMaxMHz", (uint64_t)gfxClkMaxMHz, 32);
+    setProperty("GFXClkAutoMaxMHz", (uint64_t)gfxClkMaxMHz, 32);
     setProperty("GFXClkCurrentMHz", (uint64_t)gfxClkCurrentMHz, 32);
-    setProperty("GFXClkBusyPct", (uint64_t)gfxClkBusyPct, 32);
-    setProperty("GFXClkAutoEnabled", gfxClkAutoEnabled);
-    setProperty("GFXClkAutoMaxMHz", (uint64_t)gfxClkAutoMaxMHz, 32);
     setProperty("GFXClkWorkloadMask", (uint64_t)gfxClkWorkloadMask, 32);
     setProperty("GFXClkSmuVersion", (uint64_t)gfxClkSmuVersion, 32);
     setProperty("GFXClkLastResult", (uint64_t)gfxClkLastResult, 32);

@@ -141,9 +141,6 @@ public:
     static constexpr uint32_t kSMU_RSP_OK                 = 0x01;
     static constexpr uint32_t kGFXCLK_MIN_FLOOR_MHZ       = 400;
     static constexpr uint32_t kGFXCLK_MAX_FLOOR_MHZ       = 2000;
-    static constexpr uint32_t kGFXCLK_AUTO_DEFAULT_MAX    = 2000;
-    static constexpr uint32_t kGFXCLK_AUTO_POLL_MS        = 500;
-    static constexpr uint8_t  kGFXCLK_SMU_READ_DIVIDER    = 4; // 2.0s between telemetry SMU reads
     
     
 //    static constexpr uint32_t EF = 0x88;
@@ -216,11 +213,8 @@ public:
     bool setMinGfxClk(uint32_t mhz);
     bool applyGfxClkFloor(uint32_t mhz);
     bool applyGfxClkCeiling(uint32_t mhz);
+    bool setGfxMaxClk(uint32_t maxMHz);
     bool setGfxWorkloadMask(uint32_t mask);
-    bool setGfxAutoConfig(bool enabled, uint32_t maxMHz);
-    bool readGpuActivityPct(uint32_t *outPct);
-    void updateGFXClkAuto();
-    void startGFXClkTimer();
     void publishGFXClkProperties();
     
     uint32_t totalNumberOfPhysicalCores;
@@ -354,19 +348,10 @@ public:
     uint32_t gfxClkSmuVersion = 0;
     uint32_t gfxClkLastResult = 0;
 
-    // Real-time GFXCLK telemetry and IOAccelerator-linked auto-boost governor
-    IOTimerEventSource *timerEvent_gfx = nullptr;
-    IOService *gpuAccel = nullptr;
-    bool gfxClkAutoEnabled = true;
+    // On-demand GFXCLK ceiling & telemetry (native hardware SMU DPM handles scaling)
     uint32_t gfxClkBaseMinMHz = kGFXCLK_MIN_FLOOR_MHZ;
-    uint32_t gfxClkAutoMaxMHz = kGFXCLK_AUTO_DEFAULT_MAX;
+    uint32_t gfxClkMaxMHz = kGFXCLK_MAX_FLOOR_MHZ;
     uint32_t gfxClkCurrentMHz = 0;
-    uint32_t gfxClkBusyPct = 0;
     uint32_t gfxClkWorkloadMask = 0;
-    uint8_t gfxClkHighTicks = 0;
-    uint8_t gfxClkLowTicks = 0;
-    uint8_t gfxClkProbeCooldown = 0;
-    uint8_t gfxClkPubDivider = 0;
-    uint8_t gfxClkReadDivider = 0;
 };
 #endif
